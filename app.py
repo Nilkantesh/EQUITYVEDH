@@ -36,6 +36,73 @@ def read_csv(file):
     return dl.load_csv(file)
 
 
+@st.cache_data(ttl=60, show_spinner=False)
+def get_live_quote(ticker):
+    """Best-effort Yahoo quote; returns None when a quote is unavailable."""
+    try:
+        q = screener.fetch_live_yahoo([ticker])
+        return float(q.iloc[0]) if not q.empty else None
+    except Exception:
+        return None
+
+
+@st.cache_data(ttl=900, show_spinner=False)
+def get_stock_news(ticker):
+    """Fetch recent headlines from Yahoo Finance. News availability varies by ticker."""
+    import yfinance as yf
+    items = yf.Ticker(f"{ticker}.NS").news or []
+    rows = []
+    for item in items:
+        content = item.get("content", item)
+        title = content.get("title")
+        if not title:
+            continue
+        provider = content.get("provider", {}) or {}
+        canonical = content.get("canonicalUrl", {}) or content.get("clickThroughUrl", {}) or {}
+        pub = content.get("pubDate")
+        rows.append({
+            "Headline": title,
+            "Publisher": provider.get("displayName", "Yahoo Finance"),
+            "Published": pub or "Date unavailable",
+            "URL": canonical.get("url", ""),
+        })
+    return rows
+
+
+def make_recommendations(summary, data):
+    """Rank alpha-screen candidates using alpha criteria, liquidity and momentum."""
+    state = st.session_state.get("scr")
+    if not state or not state.get("cand"):
+        return pd.DataFrame(), False
+    candidates = state["cand"]
+    fund = state["fund"].reindex(candidates)
+    stats = state["stats"]
+    probe = screener.apply_screen(fund, stats, stats["last_close"], state["crit"], state["missing"])
+    probe = probe.join(summary[["Liquidity Score", "Bucket", "ADTV (Rs cr)", "CS Spread (%)"]], how="inner")
+    momentum = data.sort_values("date").groupby("ticker").tail(64).groupby("ticker").apply(
+        lambda g: (g["close"].iloc[-1] / g["close"].iloc[0] - 1) * 100 if len(g) > 1 and g["close"].iloc[0] else 0
+    )
+    probe["63d Return %"] = momentum.reindex(probe.index)
+    alpha_score = probe["criteria_met"].fillna(0) / 15 * 100
+    liquidity_score = probe["Liquidity Score"].fillna(0)
+    momentum_score = probe["63d Return %"].rank(pct=True).fillna(0.5) * 100
+    probe["Recommendation Score"] = (0.45 * liquidity_score + 0.40 * alpha_score + 0.15 * momentum_score).clip(0, 100)
+    probe["Screen passed"] = probe["passes"]
+    # Prefer stocks passing every live criterion; if none, show strongest partial matches transparently.
+    passed = probe[probe["passes"]]
+    ranked = passed if not passed.empty else probe
+    return ranked.sort_values(["Recommendation Score", "criteria_met"], ascending=False).head(5), not passed.empty
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def calculate_rsi(close, period=14):
+    delta = close.diff()
+    gain = delta.clip(lower=0).rolling(period).mean()
+    loss = -delta.clip(upper=0).rolling(period).mean()
+    rs = gain / loss.replace(0, float("nan"))
+    return 100 - (100 / (1 + rs))
+
+
 # ---------------- Sidebar ----------------
 st.sidebar.header("Data")
 source = st.sidebar.radio("Source", ["Sample (offline)", "Yahoo Finance (live NSE)", "Upload CSV"])
@@ -110,17 +177,49 @@ if raw.empty:
 data = lq.add_base_columns(raw)
 summary = lq.summary_table(data)
 
-# ---------------- KPIs ----------------
-c1, c2, c3, c4 = st.columns(4)
-c1.metric("Stocks analysed", len(summary))
-c2.metric("Most liquid", summary.index[0], f"Score {summary['Liquidity Score'].iloc[0]:.0f}")
-c3.metric("Least liquid", summary.index[-1], f"Score {summary['Liquidity Score'].iloc[-1]:.0f}")
-c4.metric("Median ADTV", f"Rs {summary['ADTV (Rs cr)'].median():,.1f} cr")
+# ---------------- Quote strip + KPIs ----------------
+quote_ticker = st.selectbox("Stock quote", summary.index.tolist(), key="quote_ticker")
+quote_history = data[data["ticker"] == quote_ticker].sort_values("date").tail(252)
+last_close = float(quote_history["close"].iloc[-1])
+current_quote = get_live_quote(quote_ticker) if source.startswith("Yahoo") else None
+current_price = current_quote if current_quote is not None else last_close
+quote_low = float(quote_history["low"].min())
+quote_high = float(quote_history["high"].max())
+quote_source = "Yahoo latest quote" if current_quote is not None else ("Historical last close" if source.startswith("Yahoo") else "Sample / uploaded / last close")
+q1, q2, q3, q4 = st.columns(4)
+q1.metric(f"{quote_ticker} · Current price", f"₹{current_price:,.2f}",
+          f"{(current_price / last_close - 1) * 100:+.2f}% vs last close" if last_close else None)
+q2.metric("52-week low", f"₹{quote_low:,.2f}")
+q3.metric("52-week high", f"₹{quote_high:,.2f}")
+q4.metric("Last historical close", f"₹{last_close:,.2f}")
+st.caption(f"Quote source: {quote_source}. 52-week range is calculated from the loaded daily history; it may be shorter than 52 weeks if your selected date range is shorter.")
+
+k1, k2, k3, k4 = st.columns(4)
+k1.metric("Stocks analysed", len(summary))
+k2.metric("Most liquid", summary.index[0], f"Score {summary['Liquidity Score'].iloc[0]:.0f}")
+k3.metric("Least liquid", summary.index[-1], f"Score {summary['Liquidity Score'].iloc[-1]:.0f}")
+k4.metric("Median ADTV", f"Rs {summary['ADTV (Rs cr)'].median():,.1f} cr")
 
 theme.ticker_tape(summary)
 
-tab1, tabL, tab2, tab3, tabS, tab4 = st.tabs(
-    ["🏆 Ranking", "💧 Liquidity Info", "🔍 Stock deep-dive", "⚖️ Compare", "🎯 Alpha Screener", "🗂️ Data"])
+# Compact recommendation panel at the right side of the dashboard header.
+head_left, head_right = st.columns([3.2, 1.3])
+with head_left:
+    st.markdown("### Market overview")
+    st.caption("Use the tabs below for liquidity analysis, the alpha screener, advanced charts and market news.")
+with head_right:
+    st.markdown("### ⭐ Top 5 picks")
+    top_preview, has_full_pass = make_recommendations(summary, data)
+    if top_preview.empty:
+        st.info("Run the Alpha Screener to generate recommendations using both fundamentals and liquidity.")
+    else:
+        for rank, (symbol, row) in enumerate(top_preview.iterrows(), 1):
+            st.markdown(f"**{rank}. {symbol}** · {row['Recommendation Score']:.0f}/100")
+        st.caption("Passing all criteria" if has_full_pass else "Best partial matches · review failed criteria")
+
+tab1, tabL, tab2, tab3, tabS, tabRec, tabCharts, tabNews, tab4 = st.tabs(
+    ["🏆 Ranking", "💧 Liquidity Info", "🔍 Stock deep-dive", "⚖️ Compare", "🎯 Alpha Screener",
+     "⭐ Top 5 Picks", "📈 Advanced Charts", "📰 Stock News", "🗂️ Data"])
 
 # ---------------- Tab 1: ranking ----------------
 with tab1:
@@ -390,6 +489,98 @@ with tabS:
 - **Volume** uses the 20-day average (a partial intraday volume would wrongly fail stocks in the morning).
 - Not investment advice - always verify on Screener.in / company filings.
                 """)
+
+# ---------------- Top 5 recommendations ----------------
+with tabRec:
+    theme.section("⭐", "Top 5 stock recommendations")
+    recs, all_pass = make_recommendations(summary, data)
+    if recs.empty:
+        st.info("No alpha-screen results are available yet. Open the Alpha Screener tab, choose your criteria and click **Run screener**.")
+    else:
+        st.caption("Ranking formula: 45% liquidity score + 40% alpha-screen criteria + 15% 63-trading-day momentum. This is a research shortlist, not a guarantee of returns.")
+        if not all_pass:
+            st.warning("No candidate currently passes every alpha criterion. These are the strongest partial matches; check the criteria and missing data before using this list.")
+        display = recs[["Recommendation Score", "Liquidity Score", "Bucket", "ADTV (Rs cr)", "CS Spread (%)",
+                        "criteria_met", "63d Return %", "price", "passes"]].copy()
+        display.columns = ["Combined score", "Liquidity score", "Liquidity", "ADTV (Rs cr)", "Spread %",
+                           "Alpha criteria met", "63d return %", "Current/last price", "Passes all rules"]
+        st.dataframe(display.style.format({"Combined score": "{:.1f}", "Liquidity score": "{:.1f}",
+            "ADTV (Rs cr)": "{:,.2f}", "Spread %": "{:.3f}", "63d return %": "{:+.2f}",
+            "Current/last price": "₹{:,.2f}"}, na_rep="-"), width="stretch", hide_index=False)
+        selected_rec = st.selectbox("Open a recommended stock", recs.index.tolist(), key="recommended_stock")
+        st.write(f"**{selected_rec}** — Alpha criteria: {int(recs.loc[selected_rec, 'criteria_met'])}/15 · "
+                 f"Liquidity: {recs.loc[selected_rec, 'Liquidity Score']:.1f}/100 · "
+                 f"63-day return: {recs.loc[selected_rec, '63d Return %']:+.2f}%")
+        st.caption("The alpha screener uses Yahoo Finance fundamentals, which may be incomplete or delayed. Verify financial statements and current prices independently.")
+
+# ---------------- Advanced chart workspace ----------------
+with tabCharts:
+    theme.section("📈", "Advanced stock charts")
+    chart_ticker = st.selectbox("Choose NSE stock", summary.index.tolist(), key="chart_ticker")
+    chart_data = data[data["ticker"] == chart_ticker].sort_values("date").copy()
+    chart_kind = st.radio("Chart style", ["Candlestick", "Line", "Area"], horizontal=True)
+    ind1, ind2, ind3, ind4 = st.columns(4)
+    show_ma20 = ind1.checkbox("MA 20", True, key="ma20")
+    show_ma50 = ind2.checkbox("MA 50", True, key="ma50")
+    show_ma200 = ind3.checkbox("MA 200", False, key="ma200")
+    show_rsi = ind4.checkbox("RSI 14", True, key="rsi14")
+    chart_data["MA20"] = chart_data["close"].rolling(20).mean()
+    chart_data["MA50"] = chart_data["close"].rolling(50).mean()
+    chart_data["MA200"] = chart_data["close"].rolling(200).mean()
+    fig = go.Figure()
+    if chart_kind == "Candlestick":
+        fig.add_trace(go.Candlestick(x=chart_data["date"], open=chart_data["open"], high=chart_data["high"],
+                                     low=chart_data["low"], close=chart_data["close"], name=chart_ticker))
+    elif chart_kind == "Line":
+        fig.add_trace(go.Scatter(x=chart_data["date"], y=chart_data["close"], mode="lines", name="Close"))
+    else:
+        fig.add_trace(go.Scatter(x=chart_data["date"], y=chart_data["close"], mode="lines", fill="tozeroy", name="Close"))
+    for enabled, col, label in [(show_ma20, "MA20", "20-day MA"), (show_ma50, "MA50", "50-day MA"),
+                                (show_ma200, "MA200", "200-day MA")]:
+        if enabled:
+            fig.add_trace(go.Scatter(x=chart_data["date"], y=chart_data[col], mode="lines", name=label))
+    fig.update_layout(height=560, title=f"{chart_ticker} · Price and moving averages", xaxis_rangeslider_visible=True,
+                      hovermode="x unified", legend_orientation="h")
+    st.plotly_chart(fig, width="stretch")
+    vol_fig = go.Figure(go.Bar(x=chart_data["date"], y=chart_data["volume"], name="Volume"))
+    vol_fig.update_layout(height=230, title="Daily traded volume", hovermode="x unified")
+    st.plotly_chart(vol_fig, width="stretch")
+    if show_rsi:
+        rsi = calculate_rsi(chart_data["close"])
+        rsi_fig = go.Figure(go.Scatter(x=chart_data["date"], y=rsi, name="RSI 14", mode="lines"))
+        rsi_fig.add_hline(y=70, line_dash="dash")
+        rsi_fig.add_hline(y=30, line_dash="dash")
+        rsi_fig.update_layout(height=250, title="Relative Strength Index (14)", yaxis_range=[0, 100])
+        st.plotly_chart(rsi_fig, width="stretch")
+    st.caption("Charts use the daily OHLCV history loaded in the sidebar. This is a Plotly-based chart workspace, not the TradingView data/feed or broker terminal.")
+
+# ---------------- Stock news ----------------
+with tabNews:
+    theme.section("📰", "Latest stock updates")
+    news_ticker = st.selectbox("News for stock", summary.index.tolist(), key="news_ticker")
+    auto_news = st.checkbox("Automatically check for updates every 15 minutes", value=True)
+    if st.button("↻ Refresh news now", key="refresh_news"):
+        get_stock_news.clear()
+    if source.startswith("Sample"):
+        st.info("Switch to Yahoo Finance (live NSE) to retrieve real stock news. Sample mode contains synthetic prices and no real news feed.")
+    else:
+        @st.fragment(run_every="15m" if auto_news else None)
+        def news_panel():
+            try:
+                news_items = get_stock_news(news_ticker)
+                st.caption(f"Last checked: {datetime.now().strftime('%d %b %Y, %H:%M:%S')} · Cached for up to 15 minutes")
+                if not news_items:
+                    st.info("No recent headlines were returned for this ticker. Try another stock or refresh later.")
+                for item in news_items[:15]:
+                    st.markdown(f"**{item['Headline']}**")
+                    st.caption(f"{item['Publisher']} · {item['Published']}")
+                    if item["URL"]:
+                        st.markdown(f"[Read full update]({item['URL']})")
+                    st.divider()
+            except Exception as exc:
+                st.warning(f"Could not load news right now: {exc}")
+        news_panel()
+    st.caption("Headlines are provided by Yahoo Finance and may not cover every NSE announcement. For material corporate disclosures, verify the NSE/BSE filing.")
 
 # ---------------- Tab 4: data ----------------
 with tab4:
